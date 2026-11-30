@@ -1408,9 +1408,10 @@ a.btn,a.btn:hover{text-decoration:none}
 .phwhy{display:block;color:var(--bad);font-size:12px;margin-top:4px}
 button[disabled],.btn[disabled]{opacity:.5;cursor:not-allowed}
 /* resize handles */
-.split{position:absolute;top:0;bottom:0;width:10px;z-index:6;cursor:col-resize;touch-action:none}
-.split::after{content:"";position:absolute;top:0;bottom:0;left:4px;width:2px;background:transparent;transition:background .12s}
-.split:hover::after,.split:focus-visible::after,body.resizing .split::after{background:var(--acc-line)}
+/* Phase 96: the resize handles only ([data-split]). A bare .split also hit the Tools page's two-column layout (tools.css). */
+.split[data-split]{position:absolute;top:0;bottom:0;width:10px;z-index:6;cursor:col-resize;touch-action:none}
+.split[data-split]::after{content:"";position:absolute;top:0;bottom:0;left:4px;width:2px;background:transparent;transition:background .12s}
+.split[data-split]:hover::after,.split[data-split]:focus-visible::after,body.resizing .split[data-split]::after{background:var(--acc-line)}
 .dl-list>.split,.ph-list>.split{right:-5px}
 .dl-call>.split{left:-5px}
 body.resizing,body.resizing *{cursor:col-resize!important;user-select:none!important}

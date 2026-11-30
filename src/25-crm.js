@@ -354,8 +354,12 @@ app.put('/api/admin/tools', async (req, res) => {
     toolState = next; toolReadAt = Date.now();
     logger.info('tools_switch', { by: ctx.user.id, tools: next });
     // Background syncs start at boot, so a change to them restarts the server (Render brings it back in under a minute).
-    res.json({ tools: TOOLS.map(t => ({ key: t.key, label: t.label, detail: t.detail, on: next[t.key] })), restarting: metaChanged });
-    if (metaChanged && process.env.RENDER) setTimeout(() => { try { S.gracefulShutdown ? S.gracefulShutdown('tools_switch') : process.exit(0); } catch { process.exit(0); } }, 1500).unref?.();
+    // Phase 96: when the tools have their own server, that one restarts (it checks the switch every minute) and the CRM
+    // stays up; it only knocks, so a sleeping tools server wakes and sees the change.
+    const split = S.ROLE === 'crm';
+    res.json({ tools: TOOLS.map(t => ({ key: t.key, label: t.label, detail: t.detail, on: next[t.key] })), restarting: metaChanged && !split });
+    if (split && S.TOOLS_API_URL) fetch(S.TOOLS_API_URL + '/api/health', { cache: 'no-store' }).catch(() => {});
+    if (metaChanged && !split && process.env.RENDER) setTimeout(() => { try { S.gracefulShutdown ? S.gracefulShutdown('tools_switch') : process.exit(0); } catch { process.exit(0); } }, 1500).unref?.();
 });
 
 // ---------------------------------------------------------------------------------------------------
@@ -413,8 +417,9 @@ app.get('/api/tools/me', async (req, res) => {
             }
         }
         const { data: u } = await supabase.from('app_users').select('full_name, email').eq('id', ctx.user.id).maybeSingle();
+        // Phase 96: where the tools run. Null means here (one server for everything).
         res.json({ me: { id: ctx.user.id, role, name: (u && (u.full_name || (u.email || '').split('@')[0])) || 'You' },
-            tools, clients: clients.map(c => ({ id: c.id, name: c.name })) });
+            tools, clients: clients.map(c => ({ id: c.id, name: c.name })), api: S.ROLE === 'crm' ? S.TOOLS_API_URL : null });
     } catch (e) { fail(res, e, 'tools_me'); }
 });
 

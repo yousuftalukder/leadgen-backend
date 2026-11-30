@@ -42,6 +42,11 @@ SUPABASE_URL=https://sasbwgollyjpwegsbrty.supabase.co
 - The Overview is an operations console (phase 94): one request, `GET /api/crm/console` (`src/25-console.js`), built at
   most once every 20 seconds for everybody; `GET /api/crm/pulse` every 30 seconds only while it is open and in view;
   the menu's counts come from `GET /api/crm/badges`. Nothing on the first page loads the lead list: keep it that way.
+- Two servers from one code base (phase 96): `PROCESS_ROLE=crm` (the CRM, Calls, Twilio, campaigns) and
+  `PROCESS_ROLE=worker` (the social media tools, every job, their schedules); not set, one server does both.
+  `src/00-role.js` says which server owns which path: a route that starts a job (`runJob`) or does heavy Apify or
+  Gemini work must be a worker path (`tests/phase96.test.js` checks), and a new background clock goes behind
+  `S.BACKGROUND` in `src/26-runtime.js`. The Tools page gets the worker's address from `/api/tools/me` (`TOOLS_API_URL`).
 - `npm run check` and `npm test` before every push; CI runs the same on every PR.
 - Each phase gets a `docs/DEPLOY-PHASEN.md` saying what to run and what changed.
 
@@ -80,7 +85,8 @@ SUPABASE_URL=https://sasbwgollyjpwegsbrty.supabase.co
   `workspace.edgelead.online` and `ai.edgelead.online`. DNS for edgelead.online is on
   Cloudflare. The team runs on credits: every production deploy (each merge to main)
   uses some, so group changes into fewer merges.
-- Server: Render, deploys from main.
+- Server: Render, deploys from main. Once split (phase 96, `docs/DEPLOY-PHASE96.md`): the CRM service
+  `leadgen-backend-1-mgzc` (always on) and the tools server `edgelead-worker`; both deploy on every merge.
 
 ## Setting up ads for a client
 
