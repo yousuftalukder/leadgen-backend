@@ -176,6 +176,9 @@ app.get('/api/health', (req, res) => res.json({
     igScoreVersion: IG_SCORE_VERSION,
     instance: S.INSTANCE_ID,
     instances: METRICS.instances || null,
+    role: S.ROLE,                                    // phase 96: crm, worker or all
+    servers: METRICS.servers || null,
+    toolsServer: S.ROLE === 'crm' ? !!S.TOOLS_API_URL : undefined,
     scheduler: S.SCHEDULER_ENABLED,
     ai: { model: GEMINI_MODEL, discovered: _geminiDiscovered.models.slice(0, 3), poolKeys: _geminiPool.rows.length, envKey: !!GEMINI_API_KEY, configured: geminiAvailable(), ok: METRICS.ai.ok, failed: METRICS.ai.failed, truncated: METRICS.ai.truncated },
     // Whether the Meta app credentials are set at all. Booleans and the API

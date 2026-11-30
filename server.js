@@ -59,6 +59,7 @@
 // Phase 55: the server is split into src/ by area. They load in this order; each
 // registers its routes on the one app as it loads, exactly as the single file did.
 const S = require('./src/shared');
+require('./src/00-role');        // phase 96: crm, worker or both (PROCESS_ROLE)
 require('./src/01-core');
 require('./src/02-usage-and-posts');
 require('./src/03-analytics');

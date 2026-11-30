@@ -16,6 +16,11 @@
 const SUPABASE_URL = 'https://sasbwgollyjpwegsbrty.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InNhc2J3Z29sbHlqcHdlZ3NicnR5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU4Mjg1MjEsImV4cCI6MjEwMTQwNDUyMX0.Ha6uDWqzC-T1Q49TE8WaqyjulPLntwt-2dSaknVtuKY';
 const BACKEND = 'https://leadgen-backend-1-mgzc.onrender.com';
+// Phase 96: the tools run on their own server. The CRM says where (/api/tools/me); until then, and when there is only
+// one server, it is the CRM's. Who you are and "Add to CRM" always go to the CRM.
+let TOOLS_API = BACKEND;
+const onCrm = path => path.startsWith('/api/crm/') || path === '/api/tools/me';
+let wakeNoted = false;
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // ------------------------------------------------------------------ helpers
@@ -44,11 +49,21 @@ const ICONS = {
 const ic = (k, cls = '') => `<svg class="ico ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[k] || ''}</svg>`;
 function toast(t, bad) { const el = document.createElement('div'); el.className = 'toast'; el.setAttribute('role', 'status'); if (bad) el.style.background = 'var(--bad)'; el.textContent = t; document.body.appendChild(el); setTimeout(() => el.remove(), 3600); }
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body } = {}, retried = false) {
     const { data } = await sb.auth.getSession();
     if (!data.session) { location.replace('/'); throw new Error('Signed out'); }
-    const r = await fetch(BACKEND + path, { method, headers: { Authorization: 'Bearer ' + data.session.access_token, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const base = onCrm(path) ? BACKEND : TOOLS_API;
+    // A tools server on Render's free plan sleeps when idle and takes up to a minute to wake: say so once.
+    const slow = base !== BACKEND && !wakeNoted ? setTimeout(() => { wakeNoted = true; toast('Waking the tools server. After a quiet spell this takes up to a minute.'); }, 6000) : null;
+    let r;
+    try { r = await fetch(base + path, { method, headers: { Authorization: 'Bearer ' + data.session.access_token, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); }
+    finally { if (slow) clearTimeout(slow); }
     const j = await r.json().catch(() => ({}));
+    // 421: that server does not run this. It answered before doing anything, so asking the right one is safe.
+    if (r.status === 421 && j.code === 'wrong_server' && !retried) {
+        const next = j.server === 'crm' ? BACKEND : j.api;
+        if (next && next !== base) { if (j.server !== 'crm') TOOLS_API = next; return api(path, { method, body }, true); }
+    }
     if (!r.ok) { const e = new Error(j.error || `The server answered ${r.status}.`); e.status = r.status; e.data = j; throw e; }
     return j;
 }
@@ -419,6 +434,7 @@ addEventListener('keydown', e => { if (e.key === 'Escape' && st.active && ['done
         $('#view').innerHTML = `<div class="empty err">Could not reach the server: ${esc(e.message)} <button class="btn sm" type="button" onclick="location.reload()">Try again</button></div>`; return;
     }
     Object.assign(st, { me: me.me, tools: me.tools, clients: me.clients });
+    if (me.api) { TOOLS_API = me.api; if (me.tools.some(t => t.open)) fetch(TOOLS_API + '/api/health', { cache: 'no-store' }).catch(() => {}); }   // start waking it now
     let saved = null; try { saved = localStorage.getItem('tools-client'); } catch {}
     st.client = (st.clients.find(c => c.id === saved) || st.clients[0] || {}).id || null;
     if (!st.tools.some(t => t.assigned)) { $('#rail').innerHTML = `<div class="brand"><b>E</b>EdgeLead <span class="brand-sub">Tools</span></div><a href="/" class="tools-link">${ic('back')}Back to the CRM</a>`; $('#view').innerHTML = noTools(); return; }

@@ -43,7 +43,7 @@ async function instanceHeartbeat() {
         const now = Date.now();
         await supabase.from('system_settings').upsert({
             key: 'instance_heartbeat:' + INSTANCE_ID,
-            value: JSON.stringify({ t: now, version: APP_VERSION, pid: process.pid }),
+            value: JSON.stringify({ t: now, version: APP_VERSION, pid: process.pid, role: S.ROLE }),
             updated_at: new Date(now).toISOString()
         }, { onConflict: 'key' });
 
@@ -51,7 +51,9 @@ async function instanceHeartbeat() {
         const others = (data || []).filter(r => r.key !== 'instance_heartbeat:' + INSTANCE_ID).map(r => {
             try { return { key: r.key, ...(JSON.parse(r.value || '{}')) }; } catch { return { key: r.key, t: 0 }; }
         });
-        const live = others.filter(o => now - Number(o.t || 0) < INSTANCE_BEAT_MS * 3);
+        // Phase 96: a CRM and a worker are meant to run side by side. Only two processes with the same clocks clash.
+        const live = others.filter(o => now - Number(o.t || 0) < INSTANCE_BEAT_MS * 3 && S.roleClash(S.ROLE, o.role));
+        METRICS.servers = others.filter(o => now - Number(o.t || 0) < INSTANCE_BEAT_MS * 3).map(o => o.role || 'all').concat(S.ROLE);
         const stale = others.filter(o => now - Number(o.t || 0) > 86400000);
         if (stale.length) {
             await supabase.from('system_settings').delete().in('key', stale.map(s => s.key));
@@ -61,7 +63,7 @@ async function instanceHeartbeat() {
             _multiInstanceSeen = true;
             logger.error('multiple_instances', { self: INSTANCE_ID, others: live.map(o => o.key) });
             alertOnce('multiple_instances',
-                `${1 + live.length} server instances are running. Rate limits, Gemini cooldowns and cancel/resume state are per-process — scale back to one instance.`,
+                `${1 + live.length} server instances with the same role (${S.ROLE}) are running. Rate limits, Gemini cooldowns, cancel/resume state and the campaign sender are per-process — run one CRM and at most one worker.`,
                 { self: INSTANCE_ID, others: live.map(o => o.key) });
         } else if (!live.length) {
             _multiInstanceSeen = false;
@@ -385,6 +387,9 @@ function preflight() {
     if (!SELF_URL) problems.push(
         'Not on Render and no SELF_URL set — the instance does not ping itself awake, ' +
         'so a long job will be interrupted whenever the user closes the tab');
+    // Phase 96: the split.
+    if (S.TOOLS_API_URL_BAD) problems.push('TOOLS_API_URL is not an http(s) address — the Tools page cannot find the tools server');
+    if (S.ROLE === 'crm' && !S.TOOLS_API_URL) problems.push('PROCESS_ROLE=crm but TOOLS_API_URL is not set — the Tools page cannot reach the tools server');
     if (BUDGET_MODE !== 'block') problems.push(`BUDGET_MODE=${BUDGET_MODE} — a run can overspend a key without pausing`);
 
     // The default run has to fit the default budget. Checking the actual number
@@ -404,7 +409,13 @@ function preflight() {
 const PORT = process.env.PORT || 10000;
 
 async function start() {
+    if (S.ROLE_ERROR) {
+        // Guessing could start a second campaign sender, so a bad role stops the deploy instead (Render keeps the old one).
+        logger.error('bad_process_role', { problem: S.ROLE_ERROR });
+        process.exit(1);
+    }
     preflight();
+    const BG = S.BACKGROUND;
 
     const server = app.listen(PORT, async () => {
         logger.info('boot', {
@@ -425,8 +436,12 @@ async function start() {
             autoResume: AUTO_RESUME,
             alerts: !!ALERT_WEBHOOK,
             instance: INSTANCE_ID,
-            scheduler: SCHEDULER_ENABLED
+            scheduler: SCHEDULER_ENABLED,
+            role: S.ROLE,
+            toolsApi: S.TOOLS_API_URL,
+            keepAwake: S.KEEP_AWAKE
         });
+        logger.info('role: ' + S.ROLE, { background: BG });
 
         await schemaProbe();
         // Phase 87: which social media tools are on. Their background work below only starts for those.
@@ -436,37 +451,58 @@ async function start() {
 
         // Jobs run in-process. Render's free tier sleeps on idle and restarts on
         // every deploy, so anything still marked running at boot is orphaned.
-        await sweepStaleJobs();
-        await sweepStaleReservations();
-        await reviveStaleKeys();
+        // Phase 96: only where jobs run. The sweep resumes what it finds, and a resumed run must not land on the CRM.
+        if (BG.jobs) {
+            await sweepStaleJobs();
+            await sweepStaleReservations();
+            await reviveStaleKeys();
 
-        setInterval(sweepStaleJobs, Math.max(5, JOB_STALE_MINUTES) * 60000).unref?.();
-        setInterval(sweepStaleReservations, Math.max(5, JOB_STALE_MINUTES) * 60000).unref?.();
-        setInterval(reviveStaleKeys, 3600000).unref?.();
-        if (SELF_URL) { setInterval(keepAwake, KEEPALIVE_MS).unref?.(); logger.info('keepalive_on', { url: SELF_URL, everyMs: KEEPALIVE_MS }); }
+            setInterval(sweepStaleJobs, Math.max(5, JOB_STALE_MINUTES) * 60000).unref?.();
+            setInterval(sweepStaleReservations, Math.max(5, JOB_STALE_MINUTES) * 60000).unref?.();
+            setInterval(reviveStaleKeys, 3600000).unref?.();
+        }
+        if (SELF_URL) {
+            // Phase 96: the worker pings only while it has work (KEEP_AWAKE=busy), so on the free plan it sleeps when idle.
+            const awake = () => S.stayAwake({ mode: S.KEEP_AWAKE, jobs: LOCAL_JOBS.size, syncing: (xp.runningIds ? xp.runningIds().length : 0),
+                reportsOn: S.toolOn('reports'), metaaiOn: S.toolOn('metaai') });
+            setInterval(() => { if (awake()) keepAwake(); }, KEEPALIVE_MS).unref?.();
+            logger.info('keepalive_on', { url: SELF_URL, everyMs: KEEPALIVE_MS, mode: S.KEEP_AWAKE });
+        }
 
         // Phase 11: heartbeat first so a second instance is visible at once,
         // then the scheduler, which stays quiet until a schedule is due.
         await instanceHeartbeat();
         setInterval(instanceHeartbeat, INSTANCE_BEAT_MS).unref?.();
-        if (SCHEDULER_ENABLED && tools.reports) {
+        if (BG.schedules && SCHEDULER_ENABLED && tools.reports) {
             setTimeout(() => schedulerTick().catch(() => {}), 15000).unref?.();
             setInterval(() => S.toolOn('reports') && schedulerTick(), Math.max(15000, SCHEDULER_POLL_MS)).unref?.();
         }
-        if (SCHEDULER_ENABLED && (tools.metaai || tools.reports)) {
+        if (BG.schedules && SCHEDULER_ENABLED && (tools.metaai || tools.reports)) {
             // Phase 30: the daily Meta read. Quiet unless a connection is due.
             setTimeout(() => metaDailyTick().catch(() => {}), 45000).unref?.();
             setInterval(() => (S.toolOn('metaai') || S.toolOn('reports')) && metaDailyTick().catch(() => {}), Math.max(60000, META_DAILY_POLL_MS)).unref?.();
         }
         // Phase 31: XpulseAI's warehouse sync on its own clock (09:00 and 21:00 UTC),
         // and the boot-time pass that provisions every connected client into it.
-        if (tools.metaai) { try { logger.info('xp_start', xp.start()); } catch (e) { logger.error('xp_start_failed', { message: e.message }); } }
-        else logger.info('xp_off', { reason: 'Edge Meta AI is switched off' });
+        if (BG.schedules && tools.metaai) { try { logger.info('xp_start', xp.start()); } catch (e) { logger.error('xp_start_failed', { message: e.message }); } }
+        else logger.info('xp_off', { reason: BG.schedules ? 'Edge Meta AI is switched off' : 'it runs on the tools server' });
+        // Phase 96: the owner flips the switch in Admin on the CRM. The worker notices within a minute and restarts when a
+        // switch its background work depends on changed, as the single server did on the spot.
+        if (S.ROLE === 'worker') {
+            setInterval(async () => {
+                const now = await S.loadToolSwitch().catch(() => null);
+                if (!now || (now.metaai === tools.metaai && now.reports === tools.reports)) return;
+                logger.warn('tools_switch_changed', { was: { metaai: tools.metaai, reports: tools.reports }, now: { metaai: now.metaai, reports: now.reports } });
+                if (process.env.RENDER) gracefulShutdown('tools_switch');
+            }, 60000).unref?.();
+        }
         // Phase 90: email campaigns send on their own clock. Nothing goes out unless a campaign is active and the mailbox
         // is connected; the leads map fills in any lead that has a city and no place yet.
-        setTimeout(() => S.campaignTick && S.campaignTick().catch(() => {}), 30000).unref?.();
-        setInterval(() => S.campaignTick && S.campaignTick().catch(() => {}), 120000).unref?.();
-        setTimeout(() => S.geocodeBackfill && S.geocodeBackfill().catch(() => {}), 60000).unref?.();
+        if (BG.campaigns) {
+            setTimeout(() => S.campaignTick && S.campaignTick().catch(() => {}), 30000).unref?.();
+            setInterval(() => S.campaignTick && S.campaignTick().catch(() => {}), 120000).unref?.();
+        }
+        if (BG.geocode) setTimeout(() => S.geocodeBackfill && S.geocodeBackfill().catch(() => {}), 60000).unref?.();
         logger.info('phase11_ready', { instance: INSTANCE_ID, scheduler: SCHEDULER_ENABLED, pollMs: SCHEDULER_POLL_MS });
     });
 

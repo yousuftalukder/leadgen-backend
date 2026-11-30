@@ -1,4 +1,4 @@
-# System review (November 2026, after phase 94)
+# System review (November 2026, after phase 96)
 
 What the system is for: **calling and lead management, with email campaigns.** Prospecting automation, scoring and the
 social media tools come after, and must never slow those down. This review measures the system against that.
@@ -41,25 +41,26 @@ social media tools come after, and must never slow those down. This review measu
 
 ## Risks, in the order I would tackle them
 
-1. **One process does everything.** The CRM API, Twilio's webhooks, the email sender, reminders, and the Apify, Gemini
-   and Meta work all share one Node process on Render. A heavy job (a large Apify import, scoring thousands of leads,
-   an AI report) runs on the same event loop that answers Twilio when a call comes in. Twilio waits 15 seconds; a busy
-   process means a missed call.
-   **Recommendation, before prospecting automation is built:** two Render services from this same repository.
-   - `web`: the CRM, Calls, the Dialer, Twilio webhooks, reminders. Small, always on, never runs a job.
-   - `worker`: prospecting, enrichment, scoring, email sending, the Meta and social tools. It takes work from the
-     `jobs` table (which already exists) and writes results back.
-   The Tools already have their own page (`/tools`), so the people side is split already; this is the server side
-   of the same line. Not built yet: the plan is a `PROCESS_ROLE=web|worker|all` setting (default `all`, as today),
-   so splitting becomes a Render settings change rather than a rewrite.
-2. **The web service must not sleep.** Calls ring through the server. On a plan that sleeps or restarts on idle, the
-   first call after a quiet spell can go to voicemail. Keep the web service on an always-on plan; the self-ping
-   (`keepAwake`) is a stopgap, not a guarantee.
+1. **One process does everything** (built in phase 96, waiting on the Render setting). The CRM API, Twilio's webhooks,
+   the email sender, and the Apify, Gemini and Meta work share one Node process. A heavy job runs on the same event
+   loop that answers Twilio when a call comes in; Twilio waits 15 seconds, so a busy process means a missed call.
+   Phase 96 lets the same code run as two Render services (`PROCESS_ROLE`, `src/00-role.js`):
+   - `crm`: the CRM, Calls, the Dialer, Twilio, email campaigns, Front end, Admin. Never runs a tool job: the tools'
+     addresses answer 421 there, before anything runs.
+   - `worker`: the social media tools and every run they start, picking interrupted runs back up, scheduled reports,
+     the Meta reads and the Edge Meta AI sync. It sleeps when idle unless scheduled tools are on.
+   Email campaigns stay on the CRM, so a sleeping or restarting worker never stops them. Not set, one process runs
+   everything, as before. **Still to do:** the Render steps in `docs/DEPLOY-PHASE96.md`; until then this risk stands.
+2. **The CRM must not sleep.** Calls ring through it. On a plan that sleeps or restarts on idle, the first call after
+   a quiet spell can go to voicemail. Keep the CRM on an always-on plan; the self-ping (`keepAwake`) is a stopgap, not
+   a guarantee. With two services this matters twice: the free plan's 750 hours a month are for the whole account,
+   and an always-on free CRM uses nearly all of them.
 3. **A lot of code the CRM no longer uses.** About 32,000 lines of server code; much of it serves the Instagram and
    Facebook reports, content plans, agency reports, reviews, the website builder and the warehouse. They are
    switched off by the Tools locks, so they cost little at run time, but they load at boot, add to every deploy's
-   risk, and make the codebase slower to change. **Recommendation:** list which routes the CRM, `/tools` and the
-   client page still call; move the rest behind the worker or delete them.
+   risk, and make the codebase slower to change. Phase 96 drew the line (`pathOwner` in `src/00-role.js`: what the
+   CRM, the worker or both answer), and `tests/phase96.test.js` checks that the CRM's pages only call the CRM.
+   **Recommendation:** delete what neither the CRM's pages nor `/tools` call.
 4. **Replies are not read.** Email campaigns stop on a reply only when someone logs it. A lead who replies "not
    interested" can get the next step. **Recommendation:** read the mailbox (IMAP) every few minutes and stop the
    campaign, file the reply on the lead, and raise it in Calls.
