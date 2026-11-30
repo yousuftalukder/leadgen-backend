@@ -17,9 +17,33 @@ const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
 
+const Module = require('module');
 const ROOT = path.join(__dirname, '..');
-process.env.SUPABASE_URL = process.env.SUPABASE_URL || 'http://127.0.0.1:9';
-process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'stub';
+
+// No database here (and Node 20 has no WebSocket for the real client): every query answers nothing.
+const chain = () => {
+    const p = Promise.resolve({ data: null, error: null, count: 0 });
+    const h = new Proxy(function () {}, {
+        get: (_, k) => (k === 'then' ? p.then.bind(p) : k === 'catch' ? p.catch.bind(p) : k === 'finally' ? p.finally.bind(p) : () => h),
+        apply: () => h
+    });
+    return h;
+};
+const stubs = {
+    '@supabase/supabase-js': { createClient: () => ({ from: chain, rpc: chain, storage: { from: chain }, auth: { getUser: async () => ({ data: null, error: new Error('stub') }) } }) },
+    dotenv: { config() {} }
+};
+const realLoad = Module._load;
+Module._load = function (req, ...rest) { return stubs[req] !== undefined ? stubs[req] : realLoad.call(this, req, ...rest); };
+process.env.SUPABASE_URL = 'http://stub'; process.env.SUPABASE_SERVICE_ROLE_KEY = 'stub';
+
+// Child mode: this file is also the server process for the two-process tests (the real express, the stub database).
+if (process.argv[2] === '--serve') {
+    require(path.join(ROOT, 'server.js'));
+    require(path.join(ROOT, 'src', 'shared')).start();
+    return;
+}
+
 delete process.env.PROCESS_ROLE; delete process.env.RENDER;
 require(path.join(ROOT, 'server.js'));
 const S = require(path.join(ROOT, 'src', 'shared'));
@@ -184,9 +208,8 @@ test('switching a background tool restarts the tools server, not the CRM', () =>
 // ---- two real processes ----
 function boot(role, extra = {}) {
     const port = 30000 + Math.floor(Math.random() * 20000);
-    const env = { ...process.env, PORT: String(port), PROCESS_ROLE: role, SUPABASE_URL: 'http://127.0.0.1:9', SUPABASE_SERVICE_ROLE_KEY: 'stub',
-        RENDER: '', SELF_URL: '', RENDER_EXTERNAL_URL: '', TOOLS_ENABLED: '', ...extra };
-    const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const env = { ...process.env, PORT: String(port), PROCESS_ROLE: role, RENDER: '', SELF_URL: '', RENDER_EXTERNAL_URL: '', TOOLS_ENABLED: '', ...extra };
+    const child = spawn(process.execPath, [__filename, '--serve'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', d => { out += d; }); child.stderr.on('data', d => { out += d; });
     const ready = new Promise((ok, no) => {
